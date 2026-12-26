@@ -1,5 +1,6 @@
 from io import BytesIO
 
+import numpy as np
 import pandas as pd
 import pytest
 
@@ -171,3 +172,50 @@ def test_same_file_always_gives_the_same_personas():
         return [csp.generate_persona_from_summary(s) for s in summaries]
 
     assert personas() == personas()
+
+
+# --- Blank details for some customers --------------------------------------
+
+def customers_with(**details):
+    """One order per customer; each keyword is a column with one value per customer."""
+    n = len(next(iter(details.values())))
+    return pd.DataFrame({
+        'transaction_id': [f'T{i}' for i in range(n)],
+        'customer_id': [f'c{i}' for i in range(n)],
+        'purchased_at': '2024-01-01',
+        'amount': 10.0,
+        'category': 'Books',
+        **details,
+    })
+
+
+def summarize_everyone(raw):
+    df = features(raw)
+    return csp.summarize_cluster(df, np.zeros(len(df), dtype=int), 0)
+
+
+def test_blank_ages_and_incomes_do_not_pull_averages_down():
+    result = summarize_everyone(customers_with(age=[30, None, 50], income=[None, 40000, 60000]))
+    assert (result['avg_age'], result['avg_income']) == (40.0, 50000.0)
+
+
+def test_blank_genders_are_not_counted_as_a_gender():
+    result = summarize_everyone(customers_with(gender=['Female', None, 'Female']))
+    assert result['gender_ratio'] == {'Female': 1.0}
+
+
+def test_segment_with_no_known_ages_or_incomes_does_not_report_them():
+    raw = customers_with(age=[None, None], income=[None, None]).astype({'age': float, 'income': float})
+    result = summarize_everyone(raw)
+    assert not {'avg_age', 'avg_income'} & result.keys()
+
+
+def test_clustering_treats_a_blank_age_as_average():
+    df = features(customers_with(age=[20, None, 40]))
+    scaled, _ = csp.prepare_features_for_clustering(df, ['age'])
+    assert scaled.ravel().tolist() == pytest.approx([-1, 0, 1])
+
+
+def test_customer_with_no_known_category_has_zero_affinity():
+    df = features(customers_with(category=['Books', None]))
+    assert df['cat_Books'].tolist() == [1.0, 0.0]

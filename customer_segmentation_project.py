@@ -239,7 +239,9 @@ def add_behavioral_features(df, tx_df):
         cat_pref = tx_df.groupby(['customer_id','category']).size().unstack(fill_value=0)
         if not cat_pref.empty:
             cat_pref = cat_pref.div(cat_pref.sum(axis=1), axis=0).add_prefix('cat_')
-            df = df.set_index('customer_id').join(cat_pref).reset_index().fillna(0)
+            df = df.set_index('customer_id').join(cat_pref).reset_index()
+            # Only the affinities: a blank age or income is unknown, not 0.
+            df[cat_pref.columns] = df[cat_pref.columns].fillna(0)
     
     # Fallback if no category columns added
     if not any(c.startswith('cat_') for c in df.columns):
@@ -254,18 +256,21 @@ def add_behavioral_features(df, tx_df):
 # -----------------------------
 
 def prepare_features_for_clustering(df, feature_columns, scaler=None):
-    # Ensure all selected features exist, fill missing with 0
+    # Ensure all selected features exist, adding absent columns as 0
     missing = [c for c in feature_columns if c not in df.columns]
     if missing:
         for c in missing:
             df[c] = 0
             
-    X = df[feature_columns].fillna(0).copy()
+    X = df[feature_columns]
     if scaler is None:
         scaler = StandardScaler()
         X_scaled = scaler.fit_transform(X)
     else:
         X_scaled = scaler.transform(X)
+    # The scaler ignores blanks. Setting them to 0 afterwards makes them the average
+    # customer, so a blank neither attracts nor repels anyone.
+    X_scaled[np.isnan(X_scaled)] = 0
     return X_scaled, scaler
 
 
@@ -325,11 +330,10 @@ def summarize_cluster(df, labels, label):
         'engagement_score': float(cluster_df['engagement_score'].mean())
     }
     
-    # Demographics if available
-    if 'age' in cluster_df.columns:
-        summary['avg_age'] = float(cluster_df['age'].mean())
-    if 'income' in cluster_df.columns:
-        summary['avg_income'] = float(cluster_df['income'].mean())
+    # Demographics if known for anyone in the cluster (averages skip blanks)
+    for col in ['age', 'income']:
+        if col in cluster_df.columns and cluster_df[col].notna().any():
+            summary[f'avg_{col}'] = float(cluster_df[col].mean())
     if 'gender' in cluster_df.columns:
         summary['gender_ratio'] = dict(cluster_df['gender'].value_counts(normalize=True).round(2))
 
