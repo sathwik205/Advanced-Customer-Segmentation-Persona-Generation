@@ -7,6 +7,17 @@ This project focuses on identifying distinct customer groups and generating mean
 
 In modern data-driven environments, treating all customers the same leads to missed opportunities. This project applies unsupervised learning techniques to uncover hidden patterns in customer data, enabling the creation of well-defined segments. These segments are further transformed into detailed customer personas that represent typical users within each group.
 
+▶️ How to Run
+
+```bash
+pip install -r requirements.txt
+streamlit run customer_segmentation_project.py
+```
+
+Then upload `sales_data_sample.csv`, or click "Generate synthetic dataset". To try it without the web page, run `python customer_segmentation_project.py --demo`, which writes its results to `output_demo/`.
+
+To run the tests: `pip install pytest`, then `pytest`.
+
 ⚙️ Methodology
 
 The workflow begins with data preprocessing, including handling missing values, encoding categorical variables, and scaling numerical features. Feature engineering is applied to derive meaningful attributes such as purchase frequency, spending habits, and engagement levels.

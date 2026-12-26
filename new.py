@@ -20,7 +20,11 @@ st.set_page_config(
 
 @st.cache_data
 def load_data(file):
-    return pd.read_csv(file, encoding='ISO-8859-1')
+    try:
+        return pd.read_csv(file, encoding='utf-8')
+    except UnicodeDecodeError:
+        file.seek(0)  # the failed attempt has already consumed the stream
+        return pd.read_csv(file, encoding='ISO-8859-1')
 
 def calculate_elbow(data, max_k=10):
     """Implementation of the Elbow Method (CO1/Unit I)"""

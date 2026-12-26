@@ -1,3 +1,4 @@
+import importlib
 import json
 from io import BytesIO
 
@@ -70,6 +71,58 @@ def test_blank_ids_do_not_add_a_customer_when_file_has_no_demographics():
 def test_uploaded_csv_opens_in_either_encoding(encoding):
     upload = BytesIO('customer,city\nAna,Málaga\n'.encode(encoding))
     assert csp.read_uploaded_csv(upload)['city'].tolist() == ['Málaga']
+
+
+@pytest.mark.parametrize('encoding', ['utf-8', 'ISO-8859-1'])
+@pytest.mark.parametrize('app', ['finalmlpro', 'new', 'new3'])
+def test_smaller_apps_read_accented_names_in_either_encoding(app, encoding):
+    upload = BytesIO('customer,city\nAna,Málaga\n'.encode(encoding))
+    assert importlib.import_module(app).load_data(upload)['city'].tolist() == ['Málaga']
+
+
+# --- Recognising columns ---------------------------------------------------
+
+def three_orders(**columns):
+    return pd.DataFrame({'order_id': [1, 2, 3], 'date': '2024-01-01', 'sales': [10.0, 20.0, 30.0], **columns})
+
+
+@pytest.mark.parametrize('id_column, name_column', [
+    ('Customer ID', 'Customer Name'),
+    ('customer_id', 'customer_name'),
+])
+def test_customers_are_told_apart_by_id_when_the_file_also_has_names(id_column, name_column):
+    raw = three_orders(**{name_column: ['John Smith', 'John Smith', 'Ann'], id_column: [1, 2, 3]})
+    customers, _ = process_single_file(raw)
+    assert customers['customer_id'].tolist() == [1, 2, 3]
+
+
+def test_file_with_two_amount_columns_can_be_read():
+    _, tx = process_single_file(three_orders(customer_id=[1, 2, 3], amount=[1.0, 2.0, 3.0]))
+    assert tx['amount'].tolist() == [10.0, 20.0, 30.0]
+
+
+@pytest.mark.parametrize('price_column', ['price', 'UnitPrice', 'PRICEEACH'])
+def test_spend_is_price_times_quantity_when_there_is_no_total(price_column):
+    raw = three_orders(customer_id=[1, 2, 3], quantity=[10, 1, 2]).rename(columns={'sales': price_column})
+    _, tx = process_single_file(raw)
+    assert tx['amount'].tolist() == [100.0, 20.0, 60.0]
+
+
+def test_price_alone_is_the_amount():
+    raw = three_orders(customer_id=[1, 2, 3]).rename(columns={'sales': 'price'})
+    _, tx = process_single_file(raw)
+    assert tx['amount'].tolist() == [10.0, 20.0, 30.0]
+
+
+# --- Dates -----------------------------------------------------------------
+
+@pytest.mark.parametrize('dates, expected', [
+    (['05/03/2024', '24/02/2024', '01/12/2024'], ['2024-03-05', '2024-02-24', '2024-12-01']),  # day first
+    (['05/03/2024', '02/24/2024', '12/01/2024'], ['2024-05-03', '2024-02-24', '2024-12-01']),  # month first
+])
+def test_dates_are_read_in_the_order_that_fits_the_whole_file(dates, expected):
+    _, tx = process_single_file(three_orders(customer_id=[1, 2, 3]).assign(date=dates))
+    assert tx['purchased_at'].dt.strftime('%Y-%m-%d').tolist() == expected
 
 
 # --- Orders with several product lines -------------------------------------
@@ -224,6 +277,25 @@ def test_customer_with_no_known_category_has_zero_affinity():
     assert df['cat_Books'].tolist() == [1.0, 0.0]
 
 
+def test_blank_amount_does_not_pull_average_order_value_down():
+    df = features(three_orders(customer_id=1).assign(sales=[100.0, None, 50.0]))
+    assert df.loc[0, 'aov'] == 75.0
+
+
+def test_words_in_the_age_column_count_as_blank():
+    assert summarize_everyone(customers_with(age=['30', 'unknown', '50']))['avg_age'] == 40.0
+
+
+def test_age_ranges_are_left_out_because_they_are_not_numbers():
+    customers, _ = process_single_file(customers_with(age=['25-34', '35-44']))
+    assert 'age' not in customers.columns
+
+
+def test_top_categories_only_lists_categories_the_segment_bought():
+    df = features(customers_with(category=['Books', 'Books', 'Home']))
+    assert list(csp.summarize_cluster(df, np.array([0, 0, 1]), 0)['top_categories']) == ['cat_Books']
+
+
 # --- DBSCAN ----------------------------------------------------------------
 
 def blob(center, n=100, seed=0):
@@ -334,3 +406,51 @@ def test_demo_clusters_on_the_same_default_features(tmp_path):
     X, _ = csp.prepare_features_for_clustering(result, RFM)
     _, expected = csp.run_kmeans(X, n_clusters=4)
     assert adjusted_rand_score(result['cluster'], expected) == pytest.approx(1)
+
+
+def test_only_usable_features_can_be_picked():
+    app = AppTest.from_file(csp.__file__, default_timeout=60).run()
+    widget(app.button, 'Generate synthetic dataset').click().run()
+    picker = widget(app.multiselect, 'Select features for clustering')
+    assert not {'customer_id', 'gender', 'city'} & set(picker.options)
+    assert {'recency', 'age', 'income', 'cat_Books'} <= set(picker.options)
+
+
+def test_picking_a_single_feature_asks_for_another():
+    app = AppTest.from_file(csp.__file__, default_timeout=60).run()
+    widget(app.button, 'Generate synthetic dataset').click().run()
+    widget(app.multiselect, 'Select features for clustering').set_value(['recency']).run()
+    assert not app.error
+    assert [w.value for w in app.warning] == ['Select at least two features']
+
+
+def upload(script, df):
+    app = AppTest.from_file(script, default_timeout=60).run()
+    app.file_uploader[0].upload('sales.csv', df.to_csv(index=False).encode(), 'text/csv')
+    return app.run()
+
+
+def test_unreadable_dates_are_reported():
+    app = upload(csp.__file__, pd.concat([
+        three_orders(customer_id=[i, i + 1, i + 2]).assign(date=['2024-01-0' + str(i + 1), '2024-02-01', bad])
+        for i, bad in ((0, 'soon'), (3, '2024-03-01'), (6, '2024-04-01'))
+    ]))
+    assert any('1 of 9 rows have no readable date' in w.value for w in app.warning)
+
+
+def test_2d_app_copes_with_a_customer_whose_refunds_exceed_purchases():
+    df = pd.DataFrame({
+        'ORDERNUMBER': range(6), 'CUSTOMERNAME': list('abcdef'), 'ORDERDATE': '2024-01-01',
+        'SALES': [-50.0, 10.0, 200.0, 30.0, 900.0, 60.0],
+    })
+    app = upload(importlib.import_module('new3').__file__, df)
+    assert not app.exception
+
+
+def test_changing_min_samples_keeps_the_eps_the_user_chose():
+    app = AppTest.from_file(csp.__file__, default_timeout=60).run()
+    widget(app.button, 'Generate synthetic dataset').click().run()
+    widget(app.selectbox, 'Clustering algorithm').select('DBSCAN').run()
+    widget(app.number_input, 'EPS (DBSCAN)').set_value(0.7).run()
+    widget(app.slider, 'Min Samples').set_value(20).run()
+    assert widget(app.number_input, 'EPS (DBSCAN)').value == 0.7

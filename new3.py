@@ -36,9 +36,10 @@ st.markdown("""
 @st.cache_data
 def load_data(file):
     try:
-        return pd.read_csv(file, encoding='ISO-8859-1')
-    except UnicodeDecodeError:
         return pd.read_csv(file, encoding='utf-8')
+    except UnicodeDecodeError:
+        file.seek(0)  # the failed attempt has already consumed the stream
+        return pd.read_csv(file, encoding='ISO-8859-1')
 
 def calculate_rfm(df):
     df['ORDERDATE'] = pd.to_datetime(df['ORDERDATE'])
@@ -125,7 +126,7 @@ def main():
                     y=y_axis, 
                     color='Cluster',
                     hover_name='CustomerName',
-                    size='Monetary', # Bubble size based on value
+                    size=rfm['Monetary'].clip(lower=0).rename('Bubble size'), # Based on value; net refunds can't be drawn below 0
                     opacity=0.7,
                     size_max=20,
                     title=f"<b>{x_axis} vs {y_axis}</b>",

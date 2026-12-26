@@ -101,6 +101,16 @@ def normalize_col_name(name):
     return re.sub(r'[^a-z0-9]', '', str(name).lower())
 
 
+def parse_dates(values):
+    """Parse dates, reading them day-first if that makes sense of more of the column."""
+    parsed = pd.to_datetime(values, errors='coerce')
+    if parsed.isna().sum() > values.isna().sum():
+        day_first = pd.to_datetime(values, errors='coerce', dayfirst=True)
+        if day_first.isna().sum() < parsed.isna().sum():
+            return day_first
+    return parsed
+
+
 def process_single_file(df):
     """
     Splits the single DataFrame into customers_df and tx_df.
@@ -113,9 +123,10 @@ def process_single_file(df):
     # Key = internal name, Value = list of possible external names (normalized)
     aliases = {
         'transaction_id': ['ordernumber', 'orderid', 'transactionid', 'transid', 'invoiceno', 'invoicenumber', 'invoice'],
-        'customer_id': ['customername', 'customerid', 'clientid', 'clientname', 'id', 'email', 'customer'],
+        # IDs before names: two customers can share a name
+        'customer_id': ['customerid', 'clientid', 'customername', 'clientname', 'id', 'email', 'customer'],
         'purchased_at': ['orderdate', 'date', 'purchasedat', 'transactiondate', 'timestamp', 'invoicedate'],
-        'amount': ['sales', 'amount', 'total', 'revenue', 'totalprice', 'price'],
+        'amount': ['sales', 'amount', 'total', 'revenue', 'totalprice'],
         'category': ['productline', 'category', 'productcategory', 'department', 'type'],
         'quantity': ['quantityordered', 'quantity', 'qty', 'count'],
         'age': ['age', 'customerage'],
@@ -132,19 +143,20 @@ def process_single_file(df):
                 rename_dict[norm_map[alias]] = internal
                 break
     
-    # Apply renaming
-    df = df.rename(columns=rename_dict)
+    # Apply renaming. A column that already has the internal name but lost to a preferred
+    # alias is dropped first, or there would be two columns with the same name.
+    replaced = [new for old, new in rename_dict.items() if old != new and new in df.columns]
+    df = df.drop(columns=replaced).rename(columns=rename_dict)
     
     # Check for essential columns and fill/warn
     if 'transaction_id' not in df.columns:
         df['transaction_id'] = df.index
         
     if 'amount' not in df.columns:
-        if 'quantity' in df.columns and 'priceeach' in [c.lower() for c in df.columns]:
-            # Try to find price column specifically
-            price_col = next((c for c in df.columns if 'price' in c.lower()), None)
-            if price_col:
-                df['amount'] = df['quantity'] * df[price_col]
+        # No total in the file, so work it out. A price next to a quantity is per unit.
+        price_col = next((norm_map[c] for c in ['priceeach', 'unitprice', 'price'] if c in norm_map), None)
+        if price_col:
+            df['amount'] = df[price_col] * df['quantity'] if 'quantity' in df.columns else df[price_col]
         
     required = ['customer_id', 'purchased_at', 'amount']
     missing = [c for c in required if c not in df.columns]
@@ -154,7 +166,7 @@ def process_single_file(df):
         raise ValueError(f"Missing required columns: {missing}. Found: {df.columns.tolist()}. Please check your CSV headers.")
 
     # 2. Extract Transactions
-    df['purchased_at'] = pd.to_datetime(df['purchased_at'], errors='coerce')
+    df['purchased_at'] = parse_dates(df['purchased_at'])
     
     # Filter for transaction columns that exist
     tx_cols = ['transaction_id', 'customer_id', 'purchased_at', 'amount']
@@ -177,7 +189,13 @@ def process_single_file(df):
     cust_data = {'customer_id': unique_customers}
     for col in ['age', 'gender', 'income', 'city']:
         if col in df.columns:
-            cust_data[col] = grp[col].first().values
+            values = grp[col].first()
+            if col in ['age', 'income']:
+                # Words such as "unknown" become blanks
+                values = pd.to_numeric(values, errors='coerce')
+                if values.isna().all():
+                    continue
+            cust_data[col] = values.values
     
     customers_df = pd.DataFrame(cust_data)
     
@@ -193,10 +211,11 @@ def group_into_orders(tx_df):
 
     A customer's lines with no order number are treated as a single order.
     """
-    return tx_df.groupby(['customer_id', 'transaction_id'], dropna=False).agg({
-        'purchased_at': 'max',
-        'amount': 'sum'
-    }).reset_index()
+    grp = tx_df.groupby(['customer_id', 'transaction_id'], dropna=False)
+    orders = grp['purchased_at'].max().to_frame()
+    # An order whose amounts are all blank has an unknown total, not a total of 0
+    orders['amount'] = grp['amount'].sum(min_count=1)
+    return orders.reset_index()
 
 
 def compute_rfm(customers_df, tx_df, snapshot_date=None):
@@ -292,7 +311,7 @@ def run_gmm(X, n_components=4, random_state=42):
     return model, labels
 
 
-def suggest_dbscan_eps(X, min_samples):
+def suggest_dbscan_eps(X, min_samples=5):
     """Suggest an EPS from how far apart the customers actually are.
 
     A fixed default fails because distances grow with the number of features. This takes
@@ -376,7 +395,8 @@ def summarize_cluster(df, labels, label):
     # Top categories
     cat_cols = [c for c in cluster_df.columns if c.startswith('cat_')]
     if cat_cols:
-        summary['top_categories'] = cluster_df[cat_cols].mean().sort_values(ascending=False).head(3).to_dict()
+        shares = cluster_df[cat_cols].mean().sort_values(ascending=False).head(3)
+        summary['top_categories'] = shares[shares > 0].to_dict()
     else:
         summary['top_categories'] = {}
         
@@ -512,7 +532,11 @@ def streamlit_app():
             
             not_found = [c for c in ['age', 'gender', 'income'] if c not in customers_df.columns]
             if not_found:
-                st.info(f"Note: not found in this file, so left out of the segments and personas: {', '.join(not_found)}.")
+                st.info(f"Note: not found in this file (or not given as numbers), so left out of the segments and personas: {', '.join(not_found)}.")
+            
+            undated = int(tx_df['purchased_at'].isna().sum())
+            if undated:
+                st.warning(f"{undated} of {len(tx_df)} rows have no readable date. They count as purchases, but not towards recency.")
                 
         except Exception as e:
             st.error(f"Error processing file: {e}")
@@ -545,11 +569,12 @@ def streamlit_app():
     df = compute_rfm(customers_df, tx_df, snapshot_date=snapshot_date)
     df = add_behavioral_features(df, tx_df)
 
-    # Feature Selection
-    features = st.multiselect('Select features for clustering', options=df.columns.tolist(), default=DEFAULT_FEATURES)
+    # Feature Selection (clustering needs numbers, and an ID number says nothing about a customer)
+    feature_options = [c for c in df.select_dtypes('number').columns if c != 'customer_id']
+    features = st.multiselect('Select features for clustering', options=feature_options, default=DEFAULT_FEATURES)
 
-    if not features:
-        st.warning('Select at least one feature')
+    if len(features) < 2:
+        st.warning('Select at least two features')
         return
 
     X_scaled, scaler = prepare_features_for_clustering(df, features)
@@ -583,9 +608,9 @@ def streamlit_app():
         model, labels = run_gmm(X_scaled, n_components=n_clusters)
     else:
         min_samples = st.slider('Min Samples', 2, 20, 5)
-        eps = st.number_input('EPS (DBSCAN)', 0.1, 10.0, suggest_dbscan_eps(X_scaled, min_samples), 0.1,
+        eps = st.number_input('EPS (DBSCAN)', 0.1, 10.0, suggest_dbscan_eps(X_scaled), 0.1,
                               help='How close customers must be to count as neighbours. The starting value is '
-                                   'suggested from your data and updates when you change the features or Min Samples.')
+                                   'suggested from your data and updates when you change the features.')
         model, labels = run_dbscan(X_scaled, eps=eps, min_samples=min_samples)
 
     df['cluster'] = labels

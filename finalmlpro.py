@@ -34,9 +34,10 @@ st.markdown("""
 @st.cache_data
 def load_data(file):
     try:
-        return pd.read_csv(file, encoding='ISO-8859-1')
-    except UnicodeDecodeError:
         return pd.read_csv(file, encoding='utf-8')
+    except UnicodeDecodeError:
+        file.seek(0)  # the failed attempt has already consumed the stream
+        return pd.read_csv(file, encoding='ISO-8859-1')
 
 def calculate_rfm(df):
     df['ORDERDATE'] = pd.to_datetime(df['ORDERDATE'])
