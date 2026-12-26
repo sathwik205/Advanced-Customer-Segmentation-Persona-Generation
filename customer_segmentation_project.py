@@ -86,6 +86,15 @@ def generate_synthetic_data_single_file(n_customers=2000, seed=42):
     return df
 
 
+def read_uploaded_csv(file):
+    """Read an uploaded CSV as UTF-8, falling back to ISO-8859-1."""
+    try:
+        return pd.read_csv(file, encoding='utf-8')
+    except UnicodeDecodeError:
+        file.seek(0)  # the failed attempt has already consumed the stream
+        return pd.read_csv(file, encoding='ISO-8859-1')
+
+
 def normalize_col_name(name):
     """Normalize column name: lowercase, remove spaces/underscores/special chars."""
     return re.sub(r'[^a-z0-9]', '', str(name).lower())
@@ -161,32 +170,13 @@ def process_single_file(df):
     # position, so any other source of IDs can assign one customer's details to another.
     grp = df.groupby('customer_id', sort=False)
     unique_customers = grp.size().index
-    n_cust = len(unique_customers)
     
-    # Prepare customer dataframe
+    # Prepare customer dataframe. Details the file doesn't have are left out: inventing
+    # them would make the segments depend on random values.
     cust_data = {'customer_id': unique_customers}
-    
-    # Handle Age
-    if 'age' in df.columns:
-        cust_data['age'] = grp['age'].first().values
-    else:
-        cust_data['age'] = np.random.randint(18, 70, size=n_cust)
-        
-    # Handle Gender
-    if 'gender' in df.columns:
-        cust_data['gender'] = grp['gender'].first().values
-    else:
-        cust_data['gender'] = np.random.choice(['Male', 'Female'], size=n_cust)
-        
-    # Handle Income
-    if 'income' in df.columns:
-        cust_data['income'] = grp['income'].first().values
-    else:
-        cust_data['income'] = np.random.normal(50000, 15000, size=n_cust).astype(int)
-    
-    # Handle City
-    if 'city' in df.columns:
-        cust_data['city'] = grp['city'].first().values
+    for col in ['age', 'gender', 'income', 'city']:
+        if col in df.columns:
+            cust_data[col] = grp[col].first().values
     
     customers_df = pd.DataFrame(cust_data)
     
@@ -197,6 +187,17 @@ def process_single_file(df):
 # 2) Preprocessing & Features
 # -----------------------------
 
+def group_into_orders(tx_df):
+    """Collapse product lines into one row per order, since files often list one row per product.
+
+    A customer's lines with no order number are treated as a single order.
+    """
+    return tx_df.groupby(['customer_id', 'transaction_id'], dropna=False).agg({
+        'purchased_at': 'max',
+        'amount': 'sum'
+    }).reset_index()
+
+
 def compute_rfm(customers_df, tx_df, snapshot_date=None):
     """Compute RFM features per customer."""
     if snapshot_date is None:
@@ -204,11 +205,11 @@ def compute_rfm(customers_df, tx_df, snapshot_date=None):
     
     snapshot_date = pd.to_datetime(snapshot_date)
 
-    agg = tx_df.groupby('customer_id').agg({
-        'purchased_at': lambda x: (snapshot_date - x.max()).days,
-        'transaction_id': 'count',
-        'amount': 'sum'
-    }).rename(columns={'purchased_at':'recency','transaction_id':'frequency','amount':'monetary'})
+    agg = group_into_orders(tx_df).groupby('customer_id').agg(
+        recency=('purchased_at', lambda x: (snapshot_date - x.max()).days),
+        frequency=('purchased_at', 'size'),
+        monetary=('amount', 'sum')
+    )
 
     # JOIN NOTE: This left join preserves all columns in customers_df (age, income, etc.)
     df = customers_df.set_index('customer_id').join(agg, how='left').fillna({'recency':999,'frequency':0,'monetary':0}).reset_index()
@@ -219,12 +220,13 @@ def compute_rfm(customers_df, tx_df, snapshot_date=None):
 def add_behavioral_features(df, tx_df):
     """Add simple behavioral features: avg_order_value, avg_days_between, category_affinity."""
     df = df.copy()
-    orders = tx_df.groupby('customer_id').agg({'amount':'mean'}).rename(columns={'amount':'aov'})
-    df = df.set_index('customer_id').join(orders['aov']).reset_index()
+    orders = group_into_orders(tx_df)
+    aov = orders.groupby('customer_id')['amount'].mean().rename('aov')
+    df = df.set_index('customer_id').join(aov).reset_index()
     df['aov'] = df['aov'].fillna(0)
 
-    # Avg days between
-    tx_sorted = tx_df.sort_values(['customer_id', 'purchased_at'])
+    # Avg days between orders
+    tx_sorted = orders.sort_values(['customer_id', 'purchased_at'])
     tx_sorted['prev_date'] = tx_sorted.groupby('customer_id')['purchased_at'].shift(1)
     tx_sorted['days_diff'] = (tx_sorted['purchased_at'] - tx_sorted['prev_date']).dt.days
     
@@ -341,21 +343,50 @@ def summarize_cluster(df, labels, label):
     return summary
 
 
+def assign_persona_names(summaries, tolerance=0.10):
+    """Add a 'persona_name' to each cluster summary, based on how its customers buy.
+
+    Order value and purchase frequency are compared with the average customer; anything
+    within `tolerance` of that average counts as average. Clusters that buy alike can
+    share a name.
+    """
+    total = sum(s['size'] for s in summaries)
+
+    def level(summary, metric):
+        average = sum(s[metric] * s['size'] for s in summaries) / total
+        if summary[metric] > average * (1 + tolerance):
+            return 'high'
+        if summary[metric] < average * (1 - tolerance):
+            return 'low'
+        return 'average'
+
+    for summary in summaries:
+        order_value = level(summary, 'avg_aov')
+        frequency = level(summary, 'avg_frequency')
+        if order_value == 'high':
+            name = 'Premium Enthusiast'
+        elif frequency == 'high':
+            name = 'Bargain Hunter' if order_value == 'low' else 'Loyal Regular'
+        elif frequency == 'low':
+            name = 'Occasional Shopper'
+        else:
+            name = 'Value-Seeker' if order_value == 'low' else 'Typical Customer'
+        summary['persona_name'] = name
+
+
 def generate_persona_from_summary(summary):
     if not summary:
         return ""
-    name_candidates = [
-        'Value-Seeker', 'Premium Enthusiast', 'Occasional Shopper', 'Loyal Regular', 'Bargain Hunter', 'Trend Follower'
-    ]
-    name = np.random.choice(name_candidates)
-    persona = f"Persona: {name} (Cluster {summary['cluster_label']})\n"
+    persona = f"Persona: {summary['persona_name']} (Cluster {summary['cluster_label']})\n"
     persona += f"Size: {summary['size']} customers\n"
     
+    demographics = []
     if 'avg_age' in summary:
-        persona += f"Age ~ {int(summary['avg_age'])}"
+        demographics.append(f"Age ~ {int(summary['avg_age'])}")
     if 'avg_income' in summary:
-        persona += f", Income ~ {int(summary['avg_income']):,}"
-    persona += "\n"
+        demographics.append(f"Income ~ {int(summary['avg_income']):,}")
+    if demographics:
+        persona += ", ".join(demographics) + "\n"
         
     persona += f"Typical behavior: Avg order value {summary['avg_aov']:.2f}, Avg frequency {summary['avg_frequency']:.1f} purchases\n"
     
@@ -407,7 +438,7 @@ APP_MARKDOWN = """
 # Customer Segmentation & Persona Generator
 
 Upload a single CSV file containing transaction data. 
-The app effectively separates customer and transaction information, filling in missing demographics with synthetic data if necessary.
+The app separates customer and transaction information. Demographics (age, gender, income) are used only if the file contains them.
 """
 
 def streamlit_app():
@@ -426,17 +457,13 @@ def streamlit_app():
     
     if uploaded_file:
         try:
-            # Try reading with different encodings
-            try:
-                raw_df = pd.read_csv(uploaded_file, encoding='utf-8')
-            except UnicodeDecodeError:
-                raw_df = pd.read_csv(uploaded_file, encoding='ISO-8859-1')
-                
+            raw_df = read_uploaded_csv(uploaded_file)
             customers_df, tx_df = process_single_file(raw_df)
-            st.success(f"File processed! Found {len(customers_df)} customers and {len(tx_df)} transactions.")
+            st.success(f"File processed! Found {len(customers_df)} customers and {len(tx_df)} transaction rows.")
             
-            if 'age' not in raw_df.columns and 'age' not in tx_df.columns:
-                st.info("Note: Demographic data (Age, Income) was not found in the file and has been synthesized for demonstration.")
+            not_found = [c for c in ['age', 'gender', 'income'] if c not in customers_df.columns]
+            if not_found:
+                st.info(f"Note: not found in this file, so left out of the segments and personas: {', '.join(not_found)}.")
                 
         except Exception as e:
             st.error(f"Error processing file: {e}")
@@ -545,6 +572,7 @@ def streamlit_app():
         if lbl == -1: continue
         summary = summarize_cluster(df, labels, lbl)
         personas.append((lbl, summary))
+    assign_persona_names([s for _, s in personas])
 
     cols = st.columns(2)
     for i, (lbl, summary) in enumerate(personas):
@@ -586,6 +614,7 @@ def demo_run_and_save(output_prefix='output_demo'):
     df['cluster'] = labels
     
     summaries = [summarize_cluster(df, labels, lbl) for lbl in sorted(set(labels)) if lbl!=-1]
+    assign_persona_names(summaries)
     personas = {s['cluster_label']: generate_persona_from_summary(s) for s in summaries}
     
     os.makedirs(output_prefix, exist_ok=True)

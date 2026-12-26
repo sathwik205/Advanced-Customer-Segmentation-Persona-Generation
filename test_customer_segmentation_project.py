@@ -1,5 +1,9 @@
-import pandas as pd
+from io import BytesIO
 
+import pandas as pd
+import pytest
+
+import customer_segmentation_project as csp
 from customer_segmentation_project import process_single_file
 
 
@@ -54,3 +58,116 @@ def test_blank_ids_do_not_add_a_customer_when_file_has_no_demographics():
     raw = raw.drop(columns=['age', 'gender', 'income', 'city'])
     customers, _ = process_single_file(raw)
     assert customers['customer_id'].tolist() == ['zoe', 'adam', 'mia']
+
+
+# --- Reading uploads -------------------------------------------------------
+
+@pytest.mark.parametrize('encoding', ['utf-8', 'ISO-8859-1'])
+def test_uploaded_csv_opens_in_either_encoding(encoding):
+    upload = BytesIO('customer,city\nAna,Málaga\n'.encode(encoding))
+    assert csp.read_uploaded_csv(upload)['city'].tolist() == ['Málaga']
+
+
+# --- Orders with several product lines -------------------------------------
+
+def order_lines():
+    """ann: order A (two lines, 40 total) and, 10 days later, order B (60)."""
+    return pd.DataFrame({
+        'transaction_id': ['A', 'A', 'B'],
+        'customer_id': ['ann', 'ann', 'ann'],
+        'purchased_at': pd.to_datetime(['2024-01-01', '2024-01-01', '2024-01-11']),
+        'amount': [10.0, 30.0, 60.0],
+        'category': ['Books', 'Home', 'Books'],
+    })
+
+
+def features(raw):
+    customers, tx = process_single_file(raw)
+    return csp.add_behavioral_features(csp.compute_rfm(customers, tx), tx)
+
+
+def test_frequency_counts_orders_not_product_lines():
+    assert features(order_lines()).loc[0, 'frequency'] == 2
+
+
+def test_average_order_value_uses_order_totals():
+    assert features(order_lines()).loc[0, 'aov'] == 50.0
+
+
+def test_days_between_purchases_ignores_lines_of_the_same_order():
+    assert features(order_lines()).loc[0, 'avg_days_between'] == 10.0
+
+
+def test_lines_with_a_blank_order_number_still_count_as_a_purchase():
+    raw = order_lines().assign(transaction_id=None)
+    row = features(raw).loc[0]
+    assert (row['frequency'], row['aov']) == (1, 100.0)
+
+
+# --- Demographics missing from the file ------------------------------------
+
+def test_missing_demographics_are_left_out_not_invented():
+    customers, _ = process_single_file(order_lines())
+    assert customers.columns.tolist() == ['customer_id']
+
+
+def summary(label=0, size=10, frequency=5.0, aov=100.0, **extra):
+    return {
+        'cluster_label': label, 'size': size, 'avg_recency': 30.0,
+        'avg_frequency': frequency, 'avg_monetary': frequency * aov, 'avg_aov': aov,
+        'engagement_score': 0.01, 'top_categories': {}, 'persona_name': 'Loyal Regular',
+        **extra,
+    }
+
+
+@pytest.mark.parametrize('demographics, expected_line', [
+    ({}, None),
+    ({'avg_age': 41.0}, 'Age ~ 41'),
+    ({'avg_income': 52000.0}, 'Income ~ 52,000'),
+    ({'avg_age': 41.0, 'avg_income': 52000.0}, 'Age ~ 41, Income ~ 52,000'),
+])
+def test_persona_mentions_only_the_demographics_it_has(demographics, expected_line):
+    lines = csp.generate_persona_from_summary(summary(**demographics)).splitlines()
+    before_behavior = lines[2:[l.startswith('Typical') for l in lines].index(True)]
+    assert before_behavior == ([expected_line] if expected_line else [])
+
+
+# --- Persona names ---------------------------------------------------------
+
+@pytest.mark.parametrize('frequency, aov, expected', [
+    (5, 150, 'Premium Enthusiast'),
+    (9, 150, 'Premium Enthusiast'),
+    (9, 100, 'Loyal Regular'),
+    (9, 60, 'Bargain Hunter'),
+    (5, 60, 'Value-Seeker'),
+    (2, 60, 'Occasional Shopper'),
+    (2, 100, 'Occasional Shopper'),
+    (5, 100, 'Typical Customer'),
+])
+def test_persona_name_reflects_buying_behavior(frequency, aov, expected):
+    # The large segment pins the customer average at 5 orders of 100 each.
+    segment = summary(label=0, size=1, frequency=frequency, aov=aov)
+    everyone_else = summary(label=1, size=1000, frequency=5, aov=100)
+    csp.assign_persona_names([segment, everyone_else])
+    assert segment['persona_name'] == expected
+
+
+def test_persona_text_uses_the_assigned_name():
+    assert csp.generate_persona_from_summary(summary()).startswith('Persona: Loyal Regular (Cluster 0)')
+
+
+def test_same_file_always_gives_the_same_personas():
+    raw = pd.concat([
+        order_lines().assign(customer_id=f'c{i}', amount=lambda d, i=i: d['amount'] * (i + 1))
+        for i in range(12)
+    ], ignore_index=True)
+
+    def personas():
+        df = features(raw)
+        X, _ = csp.prepare_features_for_clustering(df, ['recency', 'frequency', 'aov', 'monetary'])
+        _, labels = csp.run_kmeans(X, n_clusters=3)
+        summaries = [csp.summarize_cluster(df, labels, label) for label in sorted(set(labels))]
+        csp.assign_persona_names(summaries)
+        return [csp.generate_persona_from_summary(s) for s in summaries]
+
+    assert personas() == personas()
