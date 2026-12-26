@@ -451,6 +451,6 @@ def test_changing_min_samples_keeps_the_eps_the_user_chose():
     app = AppTest.from_file(csp.__file__, default_timeout=60).run()
     widget(app.button, 'Generate synthetic dataset').click().run()
     widget(app.selectbox, 'Clustering algorithm').select('DBSCAN').run()
-    widget(app.number_input, 'EPS (DBSCAN)').set_value(0.7).run()
+    widget(app.number_input, 'EPS (DBSCAN)').set_value(5.0).run()
     widget(app.slider, 'Min Samples').set_value(20).run()
-    assert widget(app.number_input, 'EPS (DBSCAN)').value == 0.7
+    assert widget(app.number_input, 'EPS (DBSCAN)').value == 5.0
