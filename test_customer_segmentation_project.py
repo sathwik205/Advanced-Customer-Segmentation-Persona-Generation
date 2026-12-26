@@ -4,6 +4,7 @@ from io import BytesIO
 import numpy as np
 import pandas as pd
 import pytest
+from sklearn.metrics import silhouette_score
 from streamlit.testing.v1 import AppTest
 
 import customer_segmentation_project as csp
@@ -223,6 +224,54 @@ def test_customer_with_no_known_category_has_zero_affinity():
     assert df['cat_Books'].tolist() == [1.0, 0.0]
 
 
+# --- DBSCAN ----------------------------------------------------------------
+
+def blob(center, n=100, seed=0):
+    return np.random.default_rng(seed).normal(center, 1.0, size=(n, 2))
+
+
+def clusters_at_suggested_eps(X):
+    _, labels = csp.run_dbscan(X, eps=csp.suggest_dbscan_eps(X, min_samples=5), min_samples=5)
+    sizes = np.bincount(labels[labels >= 0])
+    return sizes[sizes >= len(X) * 0.1].size  # ignore specks at the edges
+
+
+@pytest.mark.parametrize('scale', [0.2, 1, 3])
+def test_suggested_eps_finds_separate_groups_at_any_scale(scale):
+    assert clusters_at_suggested_eps(np.vstack([blob(0), blob(20, seed=1)]) * scale) == 2
+
+
+def test_suggested_eps_does_not_split_a_single_group():
+    assert clusters_at_suggested_eps(blob(0, n=200)) == 1
+
+
+@pytest.mark.parametrize('min_samples', [2, 20])
+def test_suggested_eps_fits_the_input_box_for_extreme_settings(min_samples):
+    assert 0.1 <= csp.suggest_dbscan_eps(np.zeros((6, 2)), min_samples) <= 10.0
+
+
+def test_quality_scores_ignore_outliers():
+    X = np.vstack([blob(0), blob(20, seed=1), [[500, 500]]])
+    labels = np.array([0] * 100 + [1] * 100 + [-1])
+    assert csp.evaluate_clusters(X, labels)['silhouette'] == pytest.approx(silhouette_score(X[:-1], labels[:-1]))
+
+
+def test_one_group_plus_outliers_has_no_quality_score():
+    X = np.vstack([blob(0), [[500, 500]]])
+    assert np.isnan(csp.evaluate_clusters(X, np.array([0] * 100 + [-1]))['silhouette'])
+
+
+@pytest.mark.parametrize('labels, expected', [
+    ([-1, -1, -1], 'No segments found'),
+    ([0, 0, -1], 'one group'),
+    ([0, 0, 1, 1, -1], '1 of 5 customers'),
+    ([0, 0, 1, 1], None),
+])
+def test_result_is_explained(labels, expected):
+    note = csp.explain_clusters(np.array(labels))
+    assert note is None if expected is None else expected in note
+
+
 # --- Running app -----------------------------------------------------------
 
 def widget(widgets, label):
@@ -248,3 +297,20 @@ def test_json_download_is_offered_without_an_extra_click():
     app = AppTest.from_file(csp.__file__, default_timeout=60).run()
     widget(app.button, 'Generate synthetic dataset').click().run()
     assert [d.proto.label for d in app.get('download_button')] == ['Download Results JSON']
+
+
+def test_dbscan_explains_an_empty_result():
+    app = AppTest.from_file(csp.__file__, default_timeout=60).run()
+    widget(app.button, 'Generate synthetic dataset').click().run()
+    widget(app.selectbox, 'Clustering algorithm').select('DBSCAN').run()
+    assert len(app.text_area) > 0  # the default setting finds something
+    widget(app.number_input, 'EPS (DBSCAN)').set_value(0.1).run()
+    assert len(app.text_area) == 0
+    assert any('No segments found' in w.value for w in app.warning)
+
+
+def test_dbscan_cannot_be_set_to_make_every_customer_a_segment():
+    app = AppTest.from_file(csp.__file__, default_timeout=60).run()
+    widget(app.button, 'Generate synthetic dataset').click().run()
+    widget(app.selectbox, 'Clustering algorithm').select('DBSCAN').run()
+    assert widget(app.slider, 'Min Samples').min == 2  # at 1, nobody needs a neighbour

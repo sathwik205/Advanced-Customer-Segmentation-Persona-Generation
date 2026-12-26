@@ -13,6 +13,7 @@ from sklearn.preprocessing import StandardScaler
 from sklearn.decomposition import PCA
 from sklearn.cluster import KMeans, DBSCAN
 from sklearn.mixture import GaussianMixture
+from sklearn.neighbors import NearestNeighbors
 from sklearn.metrics import silhouette_score, davies_bouldin_score
 from sklearn.manifold import TSNE
 
@@ -286,6 +287,18 @@ def run_gmm(X, n_components=4, random_state=42):
     return model, labels
 
 
+def suggest_dbscan_eps(X, min_samples):
+    """Suggest an EPS from how far apart the customers actually are.
+
+    A fixed default fails because distances grow with the number of features. This takes
+    the distance within which 90% of customers have `min_samples` neighbours (counting
+    themselves, as DBSCAN does), limited to the range of the input box.
+    """
+    neighbours = NearestNeighbors(n_neighbors=min(min_samples, len(X))).fit(X)
+    distances = neighbours.kneighbors(X)[0][:, -1]
+    return float(np.clip(round(np.quantile(distances, 0.9), 1), 0.1, 10.0))
+
+
 def run_dbscan(X, eps=0.5, min_samples=5):
     model = DBSCAN(eps=eps, min_samples=min_samples)
     labels = model.fit_predict(X)
@@ -298,8 +311,11 @@ def run_dbscan(X, eps=0.5, min_samples=5):
 
 def evaluate_clusters(X, labels):
     result = {}
+    # DBSCAN labels outliers -1. They are not a cluster, so they must not be scored as one.
+    clustered = labels != -1
+    X, labels = X[clustered], labels[clustered]
     unique_labels = set(labels)
-    if len(unique_labels) > 1 and (len(unique_labels - {-1}) > 0):
+    if len(unique_labels) > 1:
         try:
             result['silhouette'] = silhouette_score(X, labels)
         except Exception:
@@ -311,8 +327,23 @@ def evaluate_clusters(X, labels):
     else:
         result['silhouette'] = float('nan')
         result['davies_bouldin'] = float('nan')
-    result['n_clusters'] = len(unique_labels - {-1})
+    result['n_clusters'] = len(unique_labels)
     return result
+
+
+def explain_clusters(labels):
+    """Say in plain words when DBSCAN found too little, or left customers out. None if neither."""
+    n_clusters = len(set(labels) - {-1})
+    outliers = f"{int((labels == -1).sum())} of {len(labels)} customers"
+    if n_clusters == 0:
+        return ("No segments found: every customer counts as an outlier. "
+                "Raise EPS, lower Min Samples, or select fewer features.")
+    if n_clusters == 1:
+        return (f"DBSCAN sees one group of similar customers, not separate segments ({outliers} are outliers). "
+                "Try fewer features, such as recency, frequency and monetary, or use KMeans to divide them anyway.")
+    if -1 in labels:
+        return f"{outliers} are outliers and are not part of any persona."
+    return None
 
 
 def summarize_cluster(df, labels, label):
@@ -555,8 +586,10 @@ def streamlit_app():
         n_clusters = st.slider('Number of Components', 2, 10, 4)
         model, labels = run_gmm(X_scaled, n_components=n_clusters)
     else:
-        eps = st.number_input('EPS (DBSCAN)', 0.1, 10.0, 0.5, 0.1)
-        min_samples = st.slider('Min Samples', 1, 20, 5)
+        min_samples = st.slider('Min Samples', 2, 20, 5)
+        eps = st.number_input('EPS (DBSCAN)', 0.1, 10.0, suggest_dbscan_eps(X_scaled, min_samples), 0.1,
+                              help='How close customers must be to count as neighbours. The starting value is '
+                                   'suggested from your data and updates when you change the features or Min Samples.')
         model, labels = run_dbscan(X_scaled, eps=eps, min_samples=min_samples)
 
     df['cluster'] = labels
@@ -564,9 +597,14 @@ def streamlit_app():
     # Metrics
     eval_metrics = evaluate_clusters(X_scaled, labels)
     c1, c2, c3 = st.columns(3)
-    c1.metric('Silhouette Score', f"{eval_metrics.get('silhouette', 0):.3f}")
-    c2.metric('Davies-Bouldin', f"{eval_metrics.get('davies_bouldin', 0):.3f}")
-    c3.metric('Clusters Found', eval_metrics.get('n_clusters', 0))
+    score = lambda name: 'n/a' if math.isnan(eval_metrics[name]) else f"{eval_metrics[name]:.3f}"
+    c1.metric('Silhouette Score', score('silhouette'))
+    c2.metric('Davies-Bouldin', score('davies_bouldin'))
+    c3.metric('Clusters Found', eval_metrics['n_clusters'])
+
+    note = explain_clusters(labels)
+    if note:
+        st.warning(note)
 
     # Plot
     if X_2d is not None:
