@@ -412,6 +412,11 @@ def generate_persona_from_summary(summary):
     return persona
 
 
+def personas_to_json(summaries):
+    """Export cluster summaries as JSON, keyed by cluster number."""
+    return json.dumps({s['cluster_label']: s for s in summaries}, indent=2)
+
+
 def call_openai_generate_persona(summary, max_tokens=180):
     if openai is None:
         return generate_persona_from_summary(summary)
@@ -454,7 +459,11 @@ def streamlit_app():
 
     # Single File Upload
     uploaded_file = st.file_uploader('Upload Sales Data CSV', type=['csv'])
-    use_synth = st.button('Generate synthetic dataset')
+    if st.button('Generate synthetic dataset'):
+        with st.spinner('Generating synthetic data...'):
+            # A button is only True for one run, and every control change is a new run,
+            # so the data has to be kept in the session.
+            st.session_state['synthetic_df'] = generate_synthetic_data_single_file(n_customers=2000)
 
     customers_df = None
     tx_df = None
@@ -473,11 +482,9 @@ def streamlit_app():
             st.error(f"Error processing file: {e}")
             return
             
-    elif use_synth:
-        with st.spinner('Generating synthetic data...'):
-            raw_df = generate_synthetic_data_single_file(n_customers=2000)
-            customers_df, tx_df = process_single_file(raw_df)
-            st.success('Synthetic data generated')
+    elif 'synthetic_df' in st.session_state:
+        customers_df, tx_df = process_single_file(st.session_state['synthetic_df'])
+        st.success('Using synthetic data')
     else:
         st.info('Please upload a file or generate synthetic data to start.')
         return
@@ -590,9 +597,8 @@ def streamlit_app():
                 ai_txt = call_openai_generate_persona(summary)
                 st.info(ai_txt)
 
-    if st.button('Download Results JSON'):
-        export = {lbl: s for lbl, s in personas}
-        st.download_button('Download JSON', json.dumps(export, indent=2), file_name='personas.json')
+    if personas:
+        st.download_button('Download Results JSON', personas_to_json([s for _, s in personas]), file_name='personas.json')
 
 
 # -----------------------------

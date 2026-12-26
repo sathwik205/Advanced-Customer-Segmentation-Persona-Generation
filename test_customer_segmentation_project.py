@@ -1,8 +1,10 @@
+import json
 from io import BytesIO
 
 import numpy as np
 import pandas as pd
 import pytest
+from streamlit.testing.v1 import AppTest
 
 import customer_segmentation_project as csp
 from customer_segmentation_project import process_single_file
@@ -219,3 +221,30 @@ def test_clustering_treats_a_blank_age_as_average():
 def test_customer_with_no_known_category_has_zero_affinity():
     df = features(customers_with(category=['Books', None]))
     assert df['cat_Books'].tolist() == [1.0, 0.0]
+
+
+# --- Running app -----------------------------------------------------------
+
+def widget(widgets, label):
+    return next(w for w in widgets if w.label == label)
+
+
+def test_synthetic_data_stays_loaded_when_a_control_changes():
+    app = AppTest.from_file(csp.__file__, default_timeout=60).run()
+    widget(app.button, 'Generate synthetic dataset').click().run()
+    widget(app.slider, 'Number of Clusters').set_value(5).run()
+    assert len(app.text_area) == 5  # one persona per cluster
+
+
+def test_personas_export_as_json():
+    df = features(customers_with(age=[30, 40, 50], gender=['Female', 'Male', 'Female']))
+    summaries = [csp.summarize_cluster(df, np.array([0, 1, 1]), label) for label in np.array([0, 1])]
+    csp.assign_persona_names(summaries)
+    exported = json.loads(csp.personas_to_json(summaries))
+    assert {label: s['size'] for label, s in exported.items()} == {'0': 1, '1': 2}
+
+
+def test_json_download_is_offered_without_an_extra_click():
+    app = AppTest.from_file(csp.__file__, default_timeout=60).run()
+    widget(app.button, 'Generate synthetic dataset').click().run()
+    assert [d.proto.label for d in app.get('download_button')] == ['Download Results JSON']
