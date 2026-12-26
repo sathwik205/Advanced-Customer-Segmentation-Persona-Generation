@@ -156,13 +156,14 @@ def process_single_file(df):
         tx_df['category'] = 'General' # Fallback category
 
     # 3. Extract Customers
-    unique_customers = df['customer_id'].unique()
+    # We aggregate to get the 'first' value of demographic columns for each customer.
+    # IDs must come from this same grouping: the columns below are matched to them by
+    # position, so any other source of IDs can assign one customer's details to another.
+    grp = df.groupby('customer_id', sort=False)
+    unique_customers = grp.size().index
     n_cust = len(unique_customers)
     
     # Prepare customer dataframe
-    # We aggregate to get the 'first' value of demographic columns for each customer
-    grp = df.groupby('customer_id')
-    
     cust_data = {'customer_id': unique_customers}
     
     # Handle Age
