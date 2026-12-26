@@ -256,6 +256,11 @@ def add_behavioral_features(df, tx_df):
 # 3) Modeling & Clustering
 # -----------------------------
 
+# Category shares and demographics are described in the personas, but clustering on them
+# by default blurs the segments (silhouette 0.145 instead of 0.494 on the sample data).
+DEFAULT_FEATURES = ['recency', 'frequency', 'monetary']
+
+
 def prepare_features_for_clustering(df, feature_columns, scaler=None):
     # Ensure all selected features exist, adding absent columns as 0
     missing = [c for c in feature_columns if c not in df.columns]
@@ -340,7 +345,7 @@ def explain_clusters(labels):
                 "Raise EPS, lower Min Samples, or select fewer features.")
     if n_clusters == 1:
         return (f"DBSCAN sees one group of similar customers, not separate segments ({outliers} are outliers). "
-                "Try fewer features, such as recency, frequency and monetary, or use KMeans to divide them anyway.")
+                "Try a lower EPS or fewer features, or use KMeans to divide them anyway.")
     if -1 in labels:
         return f"{outliers} are outliers and are not part of any persona."
     return None
@@ -541,16 +546,7 @@ def streamlit_app():
     df = add_behavioral_features(df, tx_df)
 
     # Feature Selection
-    cat_cols = [c for c in df.columns if c.startswith('cat_')]
-    default_features = ['recency','frequency','monetary','aov','engagement_score'] + cat_cols
-    
-    # Add demographics if they exist in the df (they are preserved from customers_df)
-    if 'age' in df.columns:
-        default_features.append('age')
-    if 'income' in df.columns:
-        default_features.append('income')
-
-    features = st.multiselect('Select features for clustering', options=df.columns.tolist(), default=default_features)
+    features = st.multiselect('Select features for clustering', options=df.columns.tolist(), default=DEFAULT_FEATURES)
 
     if not features:
         st.warning('Select at least one feature')
@@ -651,13 +647,7 @@ def demo_run_and_save(output_prefix='output_demo'):
     df = compute_rfm(customers, transactions)
     df = add_behavioral_features(df, transactions)
     
-    # Feature selection
-    cat_cols = [c for c in df.columns if c.startswith('cat_')]
-    features = ['recency','frequency','monetary','aov','engagement_score'] + cat_cols
-    if 'age' in df.columns: features.append('age')
-    if 'income' in df.columns: features.append('income')
-    
-    X_scaled, scaler = prepare_features_for_clustering(df, features)
+    X_scaled, scaler = prepare_features_for_clustering(df, DEFAULT_FEATURES)
     model, labels = run_kmeans(X_scaled, n_clusters=4)
     df['cluster'] = labels
     

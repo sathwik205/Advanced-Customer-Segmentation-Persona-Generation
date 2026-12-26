@@ -4,7 +4,7 @@ from io import BytesIO
 import numpy as np
 import pandas as pd
 import pytest
-from sklearn.metrics import silhouette_score
+from sklearn.metrics import adjusted_rand_score, silhouette_score
 from streamlit.testing.v1 import AppTest
 
 import customer_segmentation_project as csp
@@ -264,6 +264,7 @@ def test_one_group_plus_outliers_has_no_quality_score():
 @pytest.mark.parametrize('labels, expected', [
     ([-1, -1, -1], 'No segments found'),
     ([0, 0, -1], 'one group'),
+    ([0, 0, -1], 'lower EPS'),
     ([0, 0, 1, 1, -1], '1 of 5 customers'),
     ([0, 0, 1, 1], None),
 ])
@@ -304,6 +305,8 @@ def test_dbscan_explains_an_empty_result():
     widget(app.button, 'Generate synthetic dataset').click().run()
     widget(app.selectbox, 'Clustering algorithm').select('DBSCAN').run()
     assert len(app.text_area) > 0  # the default setting finds something
+    features = widget(app.multiselect, 'Select features for clustering')
+    features.set_value(['recency', 'frequency', 'monetary', 'aov', 'engagement_score', 'age', 'income']).run()
     widget(app.number_input, 'EPS (DBSCAN)').set_value(0.1).run()
     assert len(app.text_area) == 0
     assert any('No segments found' in w.value for w in app.warning)
@@ -314,3 +317,20 @@ def test_dbscan_cannot_be_set_to_make_every_customer_a_segment():
     widget(app.button, 'Generate synthetic dataset').click().run()
     widget(app.selectbox, 'Clustering algorithm').select('DBSCAN').run()
     assert widget(app.slider, 'Min Samples').min == 2  # at 1, nobody needs a neighbour
+
+
+RFM = ['recency', 'frequency', 'monetary']
+
+
+def test_app_clusters_on_recency_frequency_and_monetary_by_default():
+    app = AppTest.from_file(csp.__file__, default_timeout=60).run()
+    widget(app.button, 'Generate synthetic dataset').click().run()
+    assert widget(app.multiselect, 'Select features for clustering').value == RFM
+
+
+def test_demo_clusters_on_the_same_default_features(tmp_path):
+    csp.demo_run_and_save(str(tmp_path))
+    result = pd.read_csv(tmp_path / 'clustered_customers.csv')
+    X, _ = csp.prepare_features_for_clustering(result, RFM)
+    _, expected = csp.run_kmeans(X, n_clusters=4)
+    assert adjusted_rand_score(result['cluster'], expected) == pytest.approx(1)
